@@ -69,6 +69,7 @@
   <span class="text-green-700">Guardado <b id="sDone" class="text-green-400">0</b></span>
   <span class="text-gray-600">Omitido <b id="sSkipped" class="text-gray-400">0</b></span>
   <span class="text-red-700">No encontrado <b id="sNotFound" class="text-red-400">0</b></span>
+  <span class="text-orange-700">Error <b id="sError" class="text-orange-400">0</b></span>
 </div>
 
 <!-- Body -->
@@ -86,14 +87,20 @@
         <button class="fbtn"    id="f-done"      onclick="setFilter('done')">Guardado</button>
         <button class="fbtn"    id="f-not_found" onclick="setFilter('not_found')">No encontrado</button>
         <button class="fbtn"    id="f-skipped"   onclick="setFilter('skipped')">Omitido</button>
+        <button class="fbtn"    id="f-error"     onclick="setFilter('error')">Error</button>
       </div>
       <div class="flex gap-1.5">
-        <button id="btnBulk" onclick="toggleBulk()"
+        <button id="btnBulk" onclick="toggleBulk('pending')"
           class="flex-1 text-xs py-1.5 rounded font-medium text-indigo-200"
           style="background:#312e81;">
           ⚡ Identificar todos los pendientes
         </button>
-        <button onclick="loadFiles()" class="fbtn text-xs px-2">↻</button>
+        <button id="btnBulkErr" onclick="toggleBulk('error')" title="Reintentar los archivos que dieron error"
+          class="text-xs px-2 py-1.5 rounded font-medium text-orange-200"
+          style="background:#431407;">
+          ↺ Errores
+        </button>
+        <button onclick="loadFiles(true)" title="Volver a leer la carpeta" class="fbtn text-xs px-2">↻</button>
       </div>
       <div id="bulkProg" class="hidden text-xs px-1" style="color:#7070a0;"></div>
     </div>
@@ -128,7 +135,7 @@ const S = {
   filter: 'all',
   selected: null,
   bulkRunning: false,
-  bulkStop: false,
+  bulkMode: 'pending',
   customDestPath: '',
 };
 
@@ -147,7 +154,13 @@ async function api(method, url, body) {
     headers: {'Content-Type':'application/json'},
     body: body ? JSON.stringify(body) : undefined,
   });
-  return r.json();
+  let data = null;
+  try { data = await r.json(); } catch (_) {}
+  if (!r.ok) {
+    const d = data?.detail;
+    throw new Error(typeof d === 'string' ? d : (d ? JSON.stringify(d) : `HTTP ${r.status}`));
+  }
+  return data;
 }
 
 async function browseFolder() {
@@ -205,12 +218,12 @@ function clearDestFolder() {
 
 async function doScan() {
   const path = document.getElementById('pathInput').value.trim();
-  if (!path) { alert('Ingresa o selecciona la carpeta con tus MP3'); return; }
+  if (!path) { alert('Ingresa o selecciona la carpeta con tu música'); return; }
   S.path = path;
   localStorage.setItem('musicTaggerPath', path);
   S.page = 0; S.filter = 'all';
   setActiveFilter('all');
-  await loadFiles();
+  await loadFiles(true);
 }
 
 (function restoreLastPaths() {
@@ -220,7 +233,7 @@ async function doScan() {
   if (savedDest) document.getElementById('destPathInput').value = savedDest;
 })();
 
-async function loadFiles() {
+async function loadFiles(refresh = false) {
   if (!S.path) return;
   
   const btnScan = document.getElementById('btnScan');
@@ -245,7 +258,7 @@ async function loadFiles() {
 
   try {
     const off = S.page * S.pageSize;
-    const data = await api('POST', `/scan?offset=${off}&limit=${S.pageSize}&filter=${encodeURIComponent(S.filter)}`, {path: S.path});
+    const data = await api('POST', `/scan?offset=${off}&limit=${S.pageSize}&filter=${encodeURIComponent(S.filter)}${refresh ? '&refresh=true' : ''}`, {path: S.path});
     S.files = data.files || [];
     S.total = data.total || 0;
 
@@ -257,13 +270,24 @@ async function loadFiles() {
     document.getElementById('sDone').textContent       = c.done       || 0;
     document.getElementById('sSkipped').textContent    = c.skipped    || 0;
     document.getElementById('sNotFound').textContent   = c.not_found  || 0;
+    document.getElementById('sError').textContent      = c.error      || 0;
     document.getElementById('statsBar').classList.remove('hidden');
+
+    // Si el archivo seleccionado cambió de estado (p. ej. durante la identificación
+    // masiva), actualizar también el panel de detalle.
+    if (S.selected) {
+      const fresh = S.files.find(x => x.path === S.selected.path);
+      if (fresh && (fresh.status !== S.selected.status || JSON.stringify(fresh.identified) !== JSON.stringify(S.selected.identified))) {
+        S.selected = fresh;
+        renderDetail();
+      }
+    }
 
     renderList();
     renderPagination();
   } catch (e) {
     if (listEl) {
-      listEl.innerHTML = `<div class="p-4 text-center text-xs text-red-400">Error al escanear: ${e.message || e}</div>`;
+      listEl.innerHTML = `<div class="p-4 text-center text-xs text-red-400">Error al escanear: ${h(e.message || String(e))}</div>`;
     }
   } finally {
     if (btnScan) {
@@ -281,7 +305,8 @@ function renderList() {
     return;
   }
   el.innerHTML = S.files.map((f, i) => {
-    const [ico] = SL[f.status] || ['?'];
+    let [ico] = SL[f.status] || ['?'];
+    if (f.status === 'identified' && f.identified?.doubtful) ico = '🟡';
     const name = f.tags?.title && f.tags?.artist
       ? `${f.tags.artist} — ${f.tags.title}`
       : (f.identified?.title && f.identified?.artist)
@@ -334,14 +359,16 @@ function renderDetail() {
 
   const [ico, lbl] = SL[f.status] || ['?', f.status];
   const has = f.identified && (f.identified.title || f.identified.artist);
+  const doubtful = f.status === 'identified' && !!f.identified?.doubtful;
   const eTitle  = h(f.identified?.title  || f.tags?.title  || '');
   const eArtist = h(f.identified?.artist || f.tags?.artist || '');
   const eAlbum  = h(f.identified?.album  || f.tags?.album  || '');
   const eYear   = h(f.identified?.year   || f.tags?.year   || '');
   const cover   = f.identified?.cover || '';
+  const ext = (f.filename.match(/\.[^.]+$/) || ['.mp3'])[0];
   const suggestName = (f.identified?.artist || f.tags?.artist) && (f.identified?.title || f.tags?.title)
-    ? h(`${f.identified?.artist || f.tags?.artist} - ${f.identified?.title || f.tags?.title}.mp3`)
-    : 'Artista - Título.mp3';
+    ? h(`${f.identified?.artist || f.tags?.artist} - ${f.identified?.title || f.tags?.title}${ext}`)
+    : `Artista - Título${h(ext)}`;
 
   const defaultDest = document.getElementById('destPathInput')?.value.trim() || '';
   const hasDefaultDest = defaultDest !== '';
@@ -352,11 +379,10 @@ function renderDetail() {
 
     <!-- File header -->
     <div class="flex gap-3 mb-4 items-start">
-      ${cover ? `<img src="${cover}" alt="cover" style="width:72px;height:72px;border-radius:8px;object-fit:cover;flex-shrink:0;" onerror="this.style.display='none'">` : ''}
+      ${cover ? `<img src="${h(cover)}" alt="cover" style="width:72px;height:72px;border-radius:8px;object-fit:cover;flex-shrink:0;" onerror="this.style.display='none'">` : ''}
       <div class="flex-1 min-w-0">
         <div class="font-medium truncate" style="font-size:15px;">${h(f.filename)}</div>
         <div class="s-${f.status} text-xs mt-1">${ico} ${lbl}</div>
-        ${f.status === 'error' ? `<div class="text-xs mt-1" style="color:#f87171;">Error</div>` : ''}
       </div>
     </div>
 
@@ -399,7 +425,7 @@ function renderDetail() {
           <input type="text" id="eYear" value="${eYear}" style="width:80px;"></div>
       </div>
       <label class="flex items-center gap-2 text-xs cursor-pointer mb-2" style="color:#7070a0;">
-        <input type="checkbox" id="eRename" ${cover || has ? 'checked' : ''}>
+        <input type="checkbox" id="eRename" ${(cover || has) && !doubtful ? 'checked' : ''}>
         <span>Renombrar archivo → <span style="color:#818cf8;">${suggestName}</span></span>
       </label>
       
@@ -413,7 +439,7 @@ function renderDetail() {
         <div id="moveOptions" class="mt-2 ml-5 ${isMoveChecked ? '' : 'hidden'} flex flex-col gap-2">
           <!-- Opción 1: Carpeta predeterminada -->
           <div class="flex items-start gap-2">
-            <input type="radio" name="moveTarget" id="moveDestDefault" value="default" ${hasDefaultDest && S.customDestPath === '' ? 'checked' : ''} ${!hasDefaultDest ? 'disabled' : ''} onchange="updateDestChoice()">
+            <input type="radio" name="moveTarget" id="moveDestDefault" value="default" ${hasDefaultDest && S.customDestPath === '' ? 'checked' : ''} ${!hasDefaultDest ? 'disabled' : ''}>
             <div class="flex flex-col">
               <label for="moveDestDefault" class="text-xs ${hasDefaultDest ? 'text-gray-300' : 'text-gray-500 cursor-not-allowed'}">
                 Carpeta predeterminada:
@@ -426,7 +452,7 @@ function renderDetail() {
           
           <!-- Opción 2: Carpeta específica -->
           <div class="flex items-start gap-2">
-            <input type="radio" name="moveTarget" id="moveDestCustom" value="custom" ${S.customDestPath !== '' || !hasDefaultDest ? 'checked' : ''} onchange="updateDestChoice()">
+            <input type="radio" name="moveTarget" id="moveDestCustom" value="custom" ${S.customDestPath !== '' || !hasDefaultDest ? 'checked' : ''}>
             <div class="flex flex-col flex-1">
               <label for="moveDestCustom" class="text-xs text-gray-300">
                 Carpeta específica:
@@ -470,6 +496,13 @@ function renderDetail() {
       <div style="white-space:pre-wrap;line-height:1.5;">${h(f.error) || 'Error desconocido. Vuelve a pulsar Identificar o revisa la terminal donde corre python app.py.'}</div>
     </div>` : ''}
 
+    ${doubtful ? `
+    <div class="mt-3 rounded-lg p-3 text-sm" style="background:#1f1a05;border:1px solid #4a3b0a;color:#fde68a;">
+      <div class="font-semibold mb-1" style="color:#facc15;">🟡 Resultado dudoso</div>
+      Shazam encontró una coincidencia poco fiable (puede ser otra canción, una versión o un popurrí).
+      Escucha el audio y compara con el nombre del archivo antes de guardar.
+    </div>` : ''}
+
     ${f.status === 'not_found' ? `
     <div class="mt-3 rounded-lg p-2.5 text-xs" style="background:#1a0a0a;border:1px solid #3b1111;color:#f87171;">
       Shazam no reconoció esta canción. Puedes editar los tags manualmente y guardar igual.
@@ -492,21 +525,23 @@ async function doIdentify() {
   btn.disabled = true;
   btn.style.opacity = '0.6';
 
-  const res = await api('POST', '/identify', {file_path: f.path});
-
-  const idx = S.files.findIndex(x => x.path === f.path);
-  if (idx !== -1) {
-    S.files[idx].status = res.status;
-    S.files[idx].identified = res.identified;
-    S.files[idx].error = res.error || null;
-    S.selected = S.files[idx];
+  try {
+    const res = await api('POST', '/identify', {file_path: f.path});
+    const idx = S.files.findIndex(x => x.path === f.path);
+    if (idx !== -1) {
+      S.files[idx].status = res.status;
+      S.files[idx].identified = res.identified;
+      S.files[idx].error = res.error || null;
+      S.selected = S.files[idx];
+    }
+    renderList();
+    renderDetail();  // vuelve a dibujar el botón en su estado normal
+  } catch (e) {
+    alert('Error al identificar: ' + e.message);
+    btn.textContent = '🔍 Identificar';
+    btn.disabled = false;
+    btn.style.opacity = '1';
   }
-  renderList();
-  renderDetail();
-
-  btn.textContent = '🔍 Identificar';
-  btn.disabled = false;
-  btn.style.opacity = '1';
 }
 
 function toggleMoveOptions() {
@@ -518,8 +553,6 @@ function toggleMoveOptions() {
     opts.classList.add('hidden');
   }
 }
-
-function updateDestChoice() {}
 
 async function browseCustomFolder() {
   try {
@@ -566,15 +599,13 @@ async function doSave() {
     }
   }
 
-  const res = await api('POST', '/update', {
-    file_path: f.path,
-    title,
-    artist,
-    album,
-    year,
-    rename,
-    dest_folder
-  });
+  let res;
+  try {
+    res = await api('POST', '/update', {file_path: f.path, title, artist, album, year, rename, dest_folder});
+  } catch (e) {
+    alert('Error al guardar: ' + e.message);
+    return;
+  }
 
   if (res.success) {
     const idx = S.files.findIndex(x => x.path === f.path);
@@ -591,15 +622,18 @@ async function doSave() {
       const next = S.files.findIndex(x => x.status === 'pending' || x.status === 'identified');
       if (next !== -1) selectFile(next);
     }, 400);
-  } else {
-    alert('Error: ' + (res.detail || JSON.stringify(res)));
   }
 }
 
 async function doSkip() {
   const f = S.selected;
   if (!f) return;
-  await api('POST', '/skip', {file_path: f.path});
+  try {
+    await api('POST', '/skip', {file_path: f.path});
+  } catch (e) {
+    alert('Error al omitir: ' + e.message);
+    return;
+  }
   const idx = S.files.findIndex(x => x.path === f.path);
   if (idx !== -1) {
     S.files[idx].status = 'skipped';
@@ -612,10 +646,24 @@ async function doSkip() {
 
 let bulkStop = false;
 
-async function toggleBulk() {
+const BULK_LABELS = {pending: '⚡ Identificar todos los pendientes', error: '↺ Errores'};
+const BULK_BG     = {pending: '#312e81', error: '#431407'};
+
+function resetBulkButtons() {
+  S.bulkRunning = false;
+  for (const [id, mode] of [['btnBulk', 'pending'], ['btnBulkErr', 'error']]) {
+    const b = document.getElementById(id);
+    b.textContent = BULK_LABELS[mode];
+    b.style.background = BULK_BG[mode];
+    b.disabled = false;
+    b.style.opacity = '1';
+  }
+}
+
+async function toggleBulk(mode = 'pending') {
   if (S.bulkRunning) {
     bulkStop = true;
-    document.getElementById('btnBulk').textContent = 'Deteniendo...';
+    document.getElementById(S.bulkMode === 'error' ? 'btnBulkErr' : 'btnBulk').textContent = 'Deteniendo...';
     return;
   }
 
@@ -623,58 +671,69 @@ async function toggleBulk() {
 
   bulkStop = false;
   S.bulkRunning = true;
-  const btn = document.getElementById('btnBulk');
+  S.bulkMode = mode;
+  const btnId = mode === 'error' ? 'btnBulkErr' : 'btnBulk';
+  const otherId = mode === 'error' ? 'btnBulk' : 'btnBulkErr';
+  const btn = document.getElementById(btnId);
   btn.textContent = '⏹ Detener';
   btn.style.background = '#7f1d1d';
+  const other = document.getElementById(otherId);
+  other.disabled = true;
+  other.style.opacity = '0.4';
 
   const prog = document.getElementById('bulkProg');
   prog.classList.remove('hidden');
-  prog.textContent = 'Cargando archivos pendientes...';
+  const what = mode === 'error' ? 'con error' : 'pendientes';
+  prog.textContent = `Cargando archivos ${what}...`;
 
-  // Fetch all pending files across all pages
-  const allPending = [];
-  let off = 0;
-  const batch = 500;
-  while (!bulkStop) {
-    const data = await api('POST', `/scan?offset=${off}&limit=${batch}&filter=pending`, {path: S.path});
-    allPending.push(...(data.files || []));
-    if ((data.files || []).length < batch) break;
-    off += batch;
+  try {
+    // Traer todos los archivos del estado elegido, de todas las páginas
+    const queue = [];
+    let off = 0;
+    const batch = 500;
+    while (!bulkStop) {
+      const data = await api('POST', `/scan?offset=${off}&limit=${batch}&filter=${mode}`, {path: S.path});
+      queue.push(...(data.files || []));
+      if ((data.files || []).length < batch) break;
+      off += batch;
+    }
+
+    if (!queue.length) {
+      prog.textContent = `No hay archivos ${what}.`;
+      return;
+    }
+
+    prog.textContent = `${queue.length} archivos ${what}. Iniciando...`;
+
+    let done = 0, found = 0, doubtful = 0, notFound = 0, errors = 0;
+    for (const f of queue) {
+      if (bulkStop) break;
+      prog.textContent = `${done+1}/${queue.length} — ${f.filename.slice(0, 45)}...`;
+
+      try {
+        const res = await api('POST', '/identify', {file_path: f.path});
+        if (res.status === 'identified') { found++; if (res.identified?.doubtful) doubtful++; }
+        else if (res.status === 'not_found') notFound++;
+        else errors++;
+      } catch (e) {
+        errors++;
+      }
+      done++;
+
+      // Refrescar la vista cada 10 archivos
+      if (done % 10 === 0) await loadFiles();
+
+      // Pausa para evitar el límite de peticiones de Shazam
+      await new Promise(r => setTimeout(r, 1200));
+    }
+
+    prog.textContent = `${bulkStop ? '⏹ Detenido' : '✅ Listo'}: ${done} procesados — ${found} identificados (${doubtful} dudosos), ${notFound} no encontrados, ${errors} con error.`;
+  } catch (e) {
+    prog.textContent = `⚠️ Error: ${e.message}`;
+  } finally {
+    resetBulkButtons();
+    await loadFiles().catch(() => {});
   }
-
-  if (!allPending.length) {
-    prog.textContent = 'No hay archivos pendientes.';
-    S.bulkRunning = false;
-    btn.textContent = '⚡ Identificar todos los pendientes';
-    btn.style.background = '#312e81';
-    return;
-  }
-
-  prog.textContent = `${allPending.length} pendientes encontrados. Iniciando...`;
-
-  let done = 0, found = 0, notFound = 0;
-  for (const f of allPending) {
-    if (bulkStop) break;
-    prog.textContent = `${done+1}/${allPending.length} — ${f.filename.slice(0, 45)}...`;
-
-    const res = await api('POST', '/identify', {file_path: f.path});
-    if (res.status === 'identified') found++;
-    else notFound++;
-    done++;
-
-    // Refresh current view every 10 files
-    if (done % 10 === 0) await loadFiles();
-
-    // Delay to avoid Shazam rate limiting
-    await new Promise(r => setTimeout(r, 1200));
-  }
-
-  prog.textContent = `✅ Listo: ${done} procesados — ${found} identificados, ${notFound} no encontrados.`;
-  S.bulkRunning = false;
-  btn.textContent = '⚡ Identificar todos los pendientes';
-  btn.style.background = '#312e81';
-
-  await loadFiles();
 }
 
 function h(s) {
